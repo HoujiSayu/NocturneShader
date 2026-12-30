@@ -1,0 +1,16 @@
+{
+    "name": "jp.houjisayu.hs-lab.ns",
+    "displayName": "HS-Lab NocturneShader",
+    "version": "0.3.2",
+    "unity": "2022.3",
+    "description": "VRChat アバター用の軽量シェーダーです。前髪・手・服などの影を、動きに合わせてリアルタイムで落とします。",
+    "author": { "name": "HoujiSayu" },
+    "license": "Zlib",
+    "vpmDependencies": {
+        "com.vrchat.avatars": ">=3.7.0",
+        "nadena.dev.ndmf": ">=1.15.0",
+        "nadena.dev.modular-avatar": ">=1.19.0"
+    },
+    "legacyFolders": {},
+    "legacyFiles": {}
+}
