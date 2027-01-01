@@ -16,11 +16,11 @@ half4 _LightColor0;
         #define LTCGI_SPECULAR_OFF
         #include "External/LTCGI/LTCGI.cginc"
     #endif
-    #if defined(_AUDIOLINK)
-        Texture2D<float4> _AudioTexture;
-    #endif
 #endif
 
+#if defined(_AUDIOLINK)
+    Texture2D<float4> _AudioTexture;
+#endif
 UNITY_DECLARE_TEX2D(_MainTex);
 UNITY_DECLARE_TEX2D_NOSAMPLER(_BumpMap);
 UNITY_DECLARE_TEX2D_NOSAMPLER(_MaskTex);
@@ -33,23 +33,50 @@ UNITY_DECLARE_TEX2D_NOSAMPLER(_EmissionMap2);
 float4 _MainTex_ST;
 half4 _Color;
 half _Cutoff, _BumpScale;
-half _LightBoost, _MinLight;
+half _LightBoost, _MinLight, _LightMax, _LightMono, _Unlit;
+half _BumpShade, _BumpMatCap, _BumpRim, _BumpSpec;
+half4 _BackColor;
+float4 _DarkDir;
+half _ShadeSun, _FaceShadeTilt;
+half _BackShade, _BackFlip, _ShadeEnv;
 half _ShadeRamp, _EdgeRamp, _HairRamp;
 half4 _RimColor;
-half _RimStart, _RimEnd;
+half _RimStart, _RimEnd, _RimPower, _RimDir, _RimShade, _RimLit;
+uint _RimMode;
 half4 _SpecColor2;
 half _Roughness;
-half _SpecAlbedo, _HairAlbedo;
+half _SpecAlbedo, _HairAlbedo, _SpecLight;
+half4 _ReflColor;
+half _Metallic, _Smoothness, _Reflectance, _ReflOwn, _ReflTexLit;
+half4 _ReflTexColor;
+UNITY_DECLARE_TEXCUBE_NOSAMPLER(_ReflTex);
+half4 _ReflTex_HDR;
+half _EmissionStrength, _EmissionStrength2, _EmissionLit;
+uint _EmissionMode, _EmissionMode2;
+half _MatCapShade, _MatCapAddShade, _GlitterShade, _GlitterRandom;
+UNITY_DECLARE_TEX2D_NOSAMPLER(_MaskTex2);
+UNITY_DECLARE_TEX2D_NOSAMPLER(_FaceShadeTex);
 half4 _MatCapColor, _MatCapAddColor;
+half _MatCapStrength, _MatCapAddStrength, _MatCapLit, _MatCapAddLit, _MatCapAlbedo;
+uint _MatCapMode, _MatCapAddMode;
+half4 _BacklightColor;
+half _BacklightPower, _BacklightView, _BacklightStart, _BacklightEnd, _BacklightAlbedo;
+half4 _GlitterColor;
+float4 _GlitterTile, _GlitterMove;
+half _GlitterPower, _GlitterSense, _GlitterAlbedo, _GlitterLit;
 half4 _EmissionColor, _EmissionColor2;
 half _EmissionAlbedo;
 half _AudioLinkBand, _AudioLinkStrength, _AudioLinkIdle;
+float4 _AudioLinkPulse, _AudioLinkWave;
 half _RimAlbedo, _MatCapAddAlbedo, _SpecToon, _SpecStart, _SpecEnd;
-uint _MaskMatCap, _MaskMatCapAdd, _MaskRim, _MaskEmission, _MaskGloss;
+uint _MaskMatCap, _MaskMatCapAdd, _MaskRim, _MaskEmission, _MaskGloss, _MaskMetal, _MaskSmooth, _MaskBacklight, _MaskGlitter;
 half4 _OutlineColor;
-float _OutlineWidth, _OutlineFixWidth;
+float _OutlineWidth, _OutlineFixWidth, _OutlineZBias;
+half4 _OutlineLitColor;
+half _OutlineLitScale, _OutlineLitOffset, _OutlineLitAlbedo, _OutlineAlbedo, _OutlineLight, _OutlineVertex, _OutlineDelete, _OutlineObject;
+UNITY_DECLARE_TEX2D_NOSAMPLER(_OutlineTex);
 Texture2D _OutlineMask; SamplerState hs_linear_repeat_sampler;
-float _WorldShadowOffset, _SelfShadowOffset, _SelfShadowReach, _SelfShadowSmooth, _SelfShadowEdge, _SelfShadowThin, _SelfShadowForm, _SelfShadowLight, _SelfShadowID;
+float _WorldShadowOffset, _SelfShadowOffset, _SelfShadowReach, _SelfShadowSmooth, _SelfShadowEdge, _SelfShadowThin, _SelfShadowForm, _SelfShadowLight, _SelfShadowID, _SelfShadowFar;
 half _SelfShadowStrength, _SelfShadowFace;
 
 struct appdata
@@ -58,6 +85,9 @@ struct appdata
     float3 normal : NORMAL;
     float4 tangent : TANGENT;
     float2 uv : TEXCOORD0;
+    #if defined(HS_OUTLINE)
+        half4 color : COLOR;
+    #endif
     UNITY_VERTEX_INPUT_INSTANCE_ID
 };
 
@@ -71,6 +101,15 @@ float3 HSEyeCenter()
     #else
         return _WorldSpaceCameraPos;
     #endif
+}
+
+// 見る人が遠いほど、自分の影を薄くする（1 近い 〜 0 遠い）。0 になったら影の描画をまるごと省く
+// 画面を拡大して撮るカメラでは、その分だけ近くにいるものとして扱う
+float HSNear(float far)
+{
+    float3 at = float3(unity_ObjectToWorld._m03, unity_ObjectToWorld._m13, unity_ObjectToWorld._m23);
+    float d = distance(HSEyeCenter(), at) / max(1, abs(unity_CameraProjection._m11) / 1.7320508);
+    return far > 0 ? smoothstep(0, 1, (far - d) / (far * 0.3)) : 1;      // 消える距離の 7 割から、なめらかに薄くする（5m なら 3.5m から）
 }
 
 // 4x4 の網点。VR でも片目ずつ同じ模様になるよう、画面の画素で決める
@@ -98,16 +137,69 @@ half4 HSBaseColor(float2 uv, float4 pos)
     return c;
 }
 
-half3 HSRamp(half x, half index)
+// rgb 色 / a 影になっていない度合い
+half4 HSRamp4(half x, half index)
 {
-    return _RampTex.Sample(sampler_linear_clamp, float3(x, 0.5, index)).rgb;
+    return _RampTex.Sample(sampler_linear_clamp, float3(x, 0.5, index));
 }
+half3 HSRamp(half x, half index) { return HSRamp4(x, index).rgb; }
 
 // 明るさの下限。いちばん明るい色成分が下限に届くまで、白い光を足す（色付きの照明の色味は残る）
 half3 HSLightFloor(half3 light)
 {
     return light + max(0, _MinLight - max(light.r, max(light.g, light.b)));
 }
+
+// 光の色の仕上げ: 上限・下限・白黒・光を受けない割合（どれも lilToon と同じ順番）
+half3 HSLight(half3 light)
+{
+    light = HSLightFloor(min(light, _LightMax));
+    light = max(light, min(light * _LightBoost, _LightMax));
+    light = lerp(light, dot(light, half3(0.333333, 0.333333, 0.333333)), _LightMono);
+    return lerp(light, 1, _Unlit);
+}
+
+// 重ね方: 0 通常 / 1 加算 / 2 スクリーン / 3 乗算
+half3 HSBlend(half3 below, half3 above, half a, uint mode)
+{
+    half3 r = mode == 0 ? above : mode == 3 ? below * above : below + above;
+    if (mode == 2) r = max(r - below * above, below);
+    return lerp(below, r, a);
+}
+
+// マスクは 1 枚の RGBA を各機能で分け合う。4 = マスクなし、5〜8 = 2 枚目の RGBA
+half HSPick(half4 mask, half4 mask2, uint channel)
+{
+    return channel == 4 ? 1 : channel > 4 ? mask2[(channel - 5) & 3] : mask[channel & 3];
+}
+
+#if defined(_GLITTER)
+// ラメ: 画像を細かいマス目に分け、マスごとに 1 粒を置く。粒ごとに向きを変え、見る角度と時間でまたたかせる
+half3 HSGlitter(float2 uv, half3 N, half3 V, half3 L)
+{
+    float2 p = uv * _GlitterTile.xy;
+    float2 fine = max(fwidth(p), 1e-5);
+    p /= max(1, floor(max(fine.x, fine.y)));        // 遠くでは粒をまとめて、ちらつきを防ぐ
+    float2 cell = floor(p), local = p - cell;
+    float best = 1e3; float3 pick = 0;
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        float2 o = float2(k & 1, k >> 1);
+        float3 r = frac(sin(float3(dot(cell + o, float2(127.1, 311.7)), dot(cell + o, float2(269.5, 183.3)), dot(cell + o, float2(419.2, 371.9)))) * 43758.5453);
+        float2 d = o - 0.5 + r.xy - local;
+        float l = dot(d, d);
+        l = lerp(l, l / max(r.z, 0.001), _GlitterRandom);
+        if (l < best) { best = l; pick = r; }
+    }
+    float3 way = normalize(abs(frac(pick * 7.31 + _Time.x * _GlitterMove.x) * 2 - 1) * 2 - 1 + 1e-4);
+    float t = (dot(way, UNITY_MATRIX_V[2].xyz) + 1) * _GlitterSense;
+    half shine = saturate(1 - _GlitterTile.w * abs(frac(t) - 0.5) * 4);
+    shine = pow(max(shine, 1e-4), _GlitterPower) * saturate((_GlitterTile.z - best) / max(fwidth(best), 1e-4));
+    half nh = saturate(dot(N, normalize(V + L * _GlitterMove.z)));
+    shine *= saturate(nh * _GlitterMove.y + 1 - _GlitterMove.y);
+    return shine * (1 - frac(pick * 91.7) * _GlitterMove.w);
+}
+#endif
 
 // 影用ライトの目印: ごく暗く、赤:緑 = 1 : 0.25（リニア）
 bool HSIsAnyShadowLight()
@@ -143,6 +235,42 @@ float HSWarp(float2 ndc)
 float HSTag(float z) { return (floor(z * 32767.5) * 2 - (_SelfShadowFace > 0.5 ? 1 : 0)) / 65535; }
 bool HSIsFace(float z) { return ((uint)(z * 65535 + 0.5) & 1) == 1; }
 
+// 後ろから見ると自分の影はほとんど見えないので、横から後ろへ回るにつれて薄くする（1 前 〜 0 後ろ）。0 なら影の描画を省く。
+// 体の大きさを変えても合うよう、水平の向きだけで決める。mesh ごとに少し違うので、影を描く側は margin の分だけ余裕を持って描く。
+// 光に背を向けた面も影にする設定 (_SelfShadowForm)・すぐ近く・上から見下ろすとき・寝転ぶなど光が真上に近いときは、省かない
+float HSFront(float3 light, float3 dir, float margin)
+{
+    float3 at = float3(unity_ObjectToWorld._m03, unity_ObjectToWorld._m13, unity_ObjectToWorld._m23), eye = HSEyeCenter();
+    float2 v = eye.xz - at.xz;
+    float d = length(v);
+    float front = smoothstep(-0.82, -0.45, dot(v, -dir.xz) / max(d * length(dir.xz), 1e-4) + margin);
+    float keep = max(max(1 - smoothstep(0.4, 0.6, d), smoothstep(0.75, 0.85, abs(dir.y))), smoothstep(-0.5, 0, eye.y - light.y));
+    return _SelfShadowForm > 0 ? 1 : max(front, keep);
+}
+// アバターが画面の外にいるか。VR の左右の目の違いや、広げた腕の分は、余裕を見ておく
+bool HSOutOfView()
+{
+    const float R = 2;
+    float3 v = mul(unity_WorldToCamera, float4(unity_ObjectToWorld._m03, unity_ObjectToWorld._m13, unity_ObjectToWorld._m23, 1)).xyz;
+    float2 t = 1.3 / max(abs(float2(unity_CameraProjection._m00, unity_CameraProjection._m11)), 1e-3);
+    float2 off = (abs(v.xy) - v.z * t) / sqrt(1 + t * t);
+    return unity_CameraProjection._m33 == 0 && (v.z < -R || max(off.x, off.y) > R);
+}
+// 3m より離れたら、影の画像の真ん中だけを使って小さく描く（1 = 全部を使う）。画面での細かさは 3m のときと同じくらいに保たれる。
+// 影を描く側と読む側で同じ値になるよう、アバターの全部の mesh に共通の「ライトの 3.2m 先」（顔）までの距離で決める
+float HSShrink(float3 light, float3 dir)
+{
+    float d = distance(HSEyeCenter(), light + dir * 3.2) / max(1, abs(unity_CameraProjection._m11) / 1.7320508);
+    return clamp(3 / max(d, 1e-3), 0.4, 1);
+}
+
+// 光の向きに足す向き。w が 1 なら、物（顔など）の向きを基準にする
+float3 HSDarkDir()
+{
+    float3 d = mul((float3x3)unity_ObjectToWorld, _DarkDir.xyz);
+    return _DarkDir.w > 0.5 ? d * (length(_DarkDir.xyz) * rsqrt(max(dot(d, d), 1e-12))) : _DarkDir.xyz;
+}
+
 // 正面から当たる光ほど明るく。真後ろの光は輪郭だけに残す（輪郭の分は画素側）
 half HSFrontLight(float3 L, float3 V)
 {
@@ -164,7 +292,7 @@ struct v2f
     half3 view : TEXCOORD2;
     half3 shadeDir : TEXCOORD3;                 // 陰を付ける向き
     half4 ambient : TEXCOORD4;                  // rgb 環境光 / a フォグ
-    half2 front : TEXCOORD5;                    // x 正面から当たる度合い / y 発光の強さ
+    half2 front : TEXCOORD5;                    // x 正面から当たる度合い / y 輪郭線の、光が当たる側の度合い
     float3 worldPos : TEXCOORD6;
     UNITY_LIGHTING_COORDS(7, 8)
     #if defined(_NORMALMAP) || defined(_HAIRSPECULAR)
@@ -207,10 +335,15 @@ v2f vert(appdata v)
         #if defined(SHADER_STAGE_VERTEX)
             width *= _OutlineMask.SampleLevel(hs_linear_repeat_sampler, TRANSFORM_TEX(v.uv, _MainTex), 0).r;
         #endif
-        p += n * width;
+        width *= lerp(1, v.color.r, _OutlineVertex);
+        p += lerp(n, mul((float3x3)unity_ObjectToWorld, v.normal), _OutlineObject) * width;     // 1 = 物の拡大率に合わせて線も太くする
+        p -= normalize(HSEyeCenter() - p) * _OutlineZBias;
     #endif
     o.pos = UnityWorldToClipPos(p);
     o.uv = TRANSFORM_TEX(v.uv, _MainTex);
+    #if defined(HS_OUTLINE)
+        if (_OutlineDelete > 0.5 && abs(width) < 1e-7) o.pos = asfloat(0x7FC00000u);     // 太さ 0 の所は、面ごと描かない
+    #endif
     o.normal = n;
     o.worldPos = p;
     #if defined(_NORMALMAP) || defined(_HAIRSPECULAR)
@@ -243,7 +376,7 @@ v2f vert(appdata v)
     #endif
 
     #if defined(SHADOWS_SCREEN)
-        o.front.x = HSFrontLight(_WorldSpaceLightPos0.xyz, V);
+        o.front.x = lerp(HSFrontLight(_WorldSpaceLightPos0.xyz, V), 1, _ShadeSun);
     #else
         o.front.x = 1;      // 影のないワールドの光は、向きが当てにならないので弱めない
     #endif
@@ -256,15 +389,15 @@ v2f vert(appdata v)
     #if defined(_HAIRSPECULAR)
         o.hairDir = L * 0.5 + V * 0.3;
     #endif
-    o.shadeDir = L;
+    // 移行したマテリアルでは、ワールドの光の向きをそのまま使う（元の見た目に合わせるため）
+    o.shadeDir = _ShadeSun > 0.5 ? normalize(_WorldSpaceLightPos0.xyz * dot(_LightColor0.rgb, half3(0.04, 0.458, 0.006)) + (lr + lg + lb) / 3 + HSDarkDir() + float3(0, 1e-5, 0)) : L;
 
-    // AudioLink: 選んだ帯域の強さで発光を揺らす。無いワールドでは決めた明るさのまま
     o.front.y = 1;
-    #if defined(_AUDIOLINK) && defined(SHADER_STAGE_VERTEX)
-        uint aw, ah;
-        _AudioTexture.GetDimensions(aw, ah);
-        o.front.y = _AudioLinkIdle;
-        if (aw > 16) o.front.y = lerp(1, _AudioTexture[uint2(0, (uint)_AudioLinkBand)].r, _AudioLinkStrength);
+
+    #if defined(HS_OUTLINE)
+        // 輪郭線の、光が当たる側の度合い
+        float2 flatN = mul((float3x3)UNITY_MATRIX_V, n).xy, flatL = mul((float3x3)UNITY_MATRIX_V, _WorldSpaceLightPos0.xyz + float3(0, 0.001, 0)).xy;
+        o.front.y = saturate((dot(flatN, flatL) * rsqrt(max(dot(flatN, flatN) * dot(flatL, flatL), 1e-8)) * 0.5 + 0.5) * _OutlineLitScale + _OutlineLitOffset) * _OutlineLitColor.a;
     #endif
 
     UNITY_TRANSFER_LIGHTING(o, v.uv);
@@ -285,72 +418,69 @@ half4 frag(v2f i, bool facing : SV_IsFrontFace) : SV_Target
     half4 col = HSBaseColor(i.uv, i.pos);
 
     #if defined(HS_OUTLINE)
-        half3 edgeLight = HSLightFloor(saturate(i.ambient.rgb + _LightColor0.rgb * i.front.x));
-        col.rgb = lerp(unity_FogColor.rgb, col.rgb * _OutlineColor.rgb * edgeLight, i.ambient.a);
+        half3 edgeLight = HSLight(i.ambient.rgb + _LightColor0.rgb * i.front.x);
+        col.rgb = lerp(1, col.rgb, _OutlineAlbedo);
+        #if defined(_OUTLINETEX)
+            col *= UNITY_SAMPLE_TEX2D_SAMPLER(_OutlineTex, _MainTex, i.uv);
+        #endif
+        col.rgb = lerp(col.rgb * _OutlineColor.rgb, lerp(1, col.rgb, _OutlineLitAlbedo) * _OutlineLitColor.rgb, i.front.y);
+        #if defined(_ALPHABLEND_ON)
+            col.a *= _OutlineColor.a;
+        #endif
+        col.rgb = lerp(unity_FogColor.rgb, col.rgb * lerp(1, edgeLight, _OutlineLight), i.ambient.a);
         return col;
     #else
 
-    half side = facing ? 1 : -1;
+    half side = facing ? 1 : 1 - 2 * _BackFlip;
     half3 Ng = normalize(i.normal) * side;
     half3 N = Ng;
     half3 V = normalize(i.view);
     half3 L = normalize(i.shadeDir);
 
+    half3 Ns = Ng, Nm = Ng, Nr = Ng, Nh = Ng;      // 陰・マットキャップ・輪郭の光・ツヤに使う向き
     #if defined(_NORMALMAP)
         half3 nt = UnpackNormalWithScale(UNITY_SAMPLE_TEX2D_SAMPLER(_BumpMap, _MainTex, i.uv), _BumpScale);
         N = normalize(i.tangent * nt.x + i.bitangent * nt.y + Ng * nt.z);
+        Ns = normalize(lerp(Ng, N, _BumpShade)); Nm = normalize(lerp(Ng, N, _BumpMatCap)); Nr = normalize(lerp(Ng, N, _BumpRim)); Nh = normalize(lerp(Ng, N, _BumpSpec));
     #endif
 
-    // マスク 1 枚を各機能で分け合う
     #if defined(_MASKMAP)
         half4 mask = UNITY_SAMPLE_TEX2D_SAMPLER(_MaskTex, _MainTex, i.uv);
-        #define HS_MASK(channel) mask[channel]
+        #if defined(_MASKMAP2)
+            half4 mask2 = UNITY_SAMPLE_TEX2D_SAMPLER(_MaskTex2, _MainTex, i.uv);
+        #else
+            half4 mask2 = 1;
+        #endif
+        #define HS_MASK(channel) HSPick(mask, mask2, channel)
     #else
         #define HS_MASK(channel) 1
     #endif
     half3 albedo = col.rgb;
-
-    half nl = saturate(dot(N, L) * 0.5 + 0.5);
+    half nl = saturate(dot(Ns, L) * 0.5 + 0.5);
+    #if defined(_FACESHADE)
+        // 顔の陰を画像で決める。R 光が顔の右側にあるとき / G 左側 / B ふつうの陰を残す割合 / A 陰の濃さ
+        half4 face = UNITY_SAMPLE_TEX2D_SAMPLER(_FaceShadeTex, _MainTex, i.uv);
+        float3 ahead = float3(unity_ObjectToWorld._m02, unity_ObjectToWorld._m12 * _FaceShadeTilt, unity_ObjectToWorld._m22);
+        float3 lamp = float3(L.x, L.y * _FaceShadeTilt, L.z);
+        half turn = dot(ahead, lamp) * rsqrt(max(dot(ahead, ahead) * dot(lamp, lamp), 1e-8));
+        half line_ = dot(L.xz, float2(unity_ObjectToWorld._m00, unity_ObjectToWorld._m20)) > 0 ? face.g : face.r;
+        nl = lerp(saturate(turn * 0.5 + line_ * 0.5 + 0.25), nl, face.b);
+    #endif
+    if (!facing) nl *= 1 - _BackShade;
+    nl = max(nl, 0.012);      // 左端は「落ちる影の色」なので、陰には使わない
 
     // 陰と縁の暗さ
-    col.rgb *= HSRamp(nl, _ShadeRamp);
+    half4 shade = HSRamp4(nl, _ShadeRamp);
+    #if defined(_FACESHADE)
+        shade = lerp(1, shade, face.a);
+    #endif
+    col.rgb *= lerp(shade.rgb, 1, saturate(i.ambient.rgb * _ShadeEnv));
     #if defined(_EDGESHADE)
         col.rgb *= HSRamp(saturate(dot(Ng, V)), _EdgeRamp);
     #endif
-    half3 add = 0;
-
-    #if defined(_MATCAP) || defined(_MATCAP_ADD)
-        half3 up = normalize(half3(0, 1, 0) - V * (V.y * 0.9));
-        half2 muv = half2(dot(cross(V, up), N), dot(up, N)) * 0.5 + 0.5;
-        #if defined(_MATCAP)
-            col.rgb *= lerp(1, _MatCapTex.Sample(sampler_linear_clamp, muv).rgb * _MatCapColor.rgb, HS_MASK(_MaskMatCap));
-        #endif
-        #if defined(_MATCAP_ADD)
-            add += _MatCapAddTex.Sample(sampler_linear_clamp, muv).rgb * _MatCapAddColor.rgb * lerp(1, albedo, _MatCapAddAlbedo) * HS_MASK(_MaskMatCapAdd);
-        #endif
-    #endif
-
-    // 輪郭の光
-    half ndv = dot(N, V);
-    half rim = saturate((1 - saturate(dot(N, normalize(i.rimDir))) - _RimStart) / (_RimEnd - _RimStart));
-    rim *= rim;
-    add += _RimColor.rgb * lerp(1, albedo, _RimAlbedo) * (rim * nl * HS_MASK(_MaskRim));
-
-    #if defined(_SPECULAR)
-        // 塗りのようなツヤ: 陰と同じ向きの光で決めるので、どのワールドでも出る
-        half toon = pow(saturate(dot(N, normalize(V + L))), 1 / (_Roughness * _Roughness));
-        toon = saturate((toon - _SpecStart) / max(_SpecEnd - _SpecStart, 0.01)) * _SpecToon;
-        add += _SpecColor2.rgb * lerp(1, albedo, _SpecAlbedo) * (toon * HS_MASK(_MaskGloss));
-    #endif
-
-    #if defined(_HAIRSPECULAR)
-        // 髪の輪: 頭の上方向を抜いた向きと毛の流れの角度で決める
-        half3 headUp = normalize(unity_ObjectToWorld._m01_m11_m21);
-        half3 h = normalize(i.hairDir + Ng - headUp * dot(Ng, headUp));
-        add += HSRamp(dot(i.bitangent, h) * 0.5 + 0.5, _HairRamp) * lerp(1, albedo, _HairAlbedo) * (nl * HS_MASK(_MaskGloss));
-    #endif
 
     // 光の色
+    half ndv = dot(N, V);
     UNITY_LIGHT_ATTENUATION(atten, i, i.worldPos);
     half3 direct = _LightColor0.rgb * atten;
     half frontLight = i.front.x;
@@ -368,33 +498,121 @@ half4 frag(v2f i, bool facing : SV_IsFrontFace) : SV_Target
         }
         frontLight = saturate(frontLight + back * back);
     #endif
-    half3 light = saturate(i.ambient.rgb + direct * frontLight);
-    light = HSLightFloor(light);
-    light = max(light, saturate(light * _LightBoost));
+    half3 light = HSLight(i.ambient.rgb + direct * frontLight);
+    col.rgb *= light;
 
-    col.rgb = (col.rgb + add) * light;
+    // 主な光の向き（光の無いワールドでは _DarkDir）
+    half3 sun = _ShadeSun > 0.5 ? L : normalize(_WorldSpaceLightPos0.xyz * dot(_LightColor0.rgb, 0.3333) + HSDarkDir() + float3(0, 1e-5, 0));
 
-    #if defined(_SPECULAR)
-        half3 hv = normalize(V + _WorldSpaceLightPos0.xyz);
-        half nh = saturate(dot(N, hv)), lh = saturate(dot(_WorldSpaceLightPos0.xyz, hv));
-        half r2 = _Roughness * _Roughness;
-        half d = nh * nh * (r2 - 1) + 1.00001;
-        half term = r2 * 0.04 / (d * d * max(0.1, lh * lh) * (_Roughness * 4 + 2));
-        col.rgb += _SpecColor2.rgb * lerp(1, albedo, _SpecAlbedo) * direct * ((1 - _SpecToon) * term * saturate(dot(N, _WorldSpaceLightPos0.xyz)) * HS_MASK(_MaskGloss));
+    // 逆光ライト: 光を背にした側の縁を明るくする
+    #if defined(_BACKLIGHT)
+        half against = pow(saturate(0.5 - dot(V, sun) * 0.5), _BacklightPower);
+        half lit = dot(normalize(sun - V * _BacklightView), N) * 0.5 + 0.5;
+        lit = saturate((lit - _BacklightStart) / max(_BacklightEnd - _BacklightStart, 0.002));
+        col.rgb += _BacklightColor.rgb * lerp(1, albedo, _BacklightAlbedo) * light * (facing ? against * lit * HS_MASK(_MaskBacklight) : 0);
     #endif
 
+    // 金属と映り込み: 金属の所は元の色を消し、まわりの景色（リフレクションプローブ）を映す
+    #if defined(_METAL)
+        half metal = _Metallic * HS_MASK(_MaskMetal), smooth = _Smoothness * HS_MASK(_MaskSmooth);
+        half blur = 1 - smooth;
+        half3 f0 = lerp(_Reflectance, albedo, metal);
+        half3 way = reflect(-V, Nh);
+        half lod = blur * (1.7 - 0.7 * blur) * 6;
+        half3 scene;
+        [branch] if (_ReflOwn > 0.5 || unity_SpecCube0_HDR.x == 0)     // 専用の映り込み画像（まわりの景色が無いワールドでも使う）
+            scene = DecodeHDR(UNITY_SAMPLE_TEXCUBE_SAMPLER_LOD(_ReflTex, unity_SpecCube0, way, lod), _ReflTex_HDR) * _ReflTexColor.rgb * lerp(1, light, _ReflTexLit);
+        else
+            scene = DecodeHDR(UNITY_SAMPLE_TEXCUBE_LOD(unity_SpecCube0, way, lod), unity_SpecCube0_HDR);
+        half grazing = saturate(smooth + 0.04 + metal * 0.96), edge = pow(1 - saturate(dot(Nh, V)), 5);
+        half3 mirror = scene * lerp(f0, grazing, edge) / (blur * blur * blur * blur + 1);
+        col.rgb = col.rgb * (1 - metal) + mirror * _ReflColor.rgb * HS_MASK(_MaskGloss);
+    #endif
+
+    #if defined(_SPECULAR)
+        // 塗りのようなツヤ: 標準では陰と同じ向きの光で決めるので、どのワールドでも出る
+        half3 hv = normalize(V + lerp(L, sun, _SpecLight));
+        half gate = HS_MASK(_MaskSmooth);
+        half rough = max(lerp(1, _Roughness, gate), 0.05);
+        half3 gloss = _SpecColor2.rgb * lerp(1, albedo, _SpecAlbedo) * HS_MASK(_MaskGloss);
+        half3 f = 1;
+        #if defined(_METAL)
+            f = f0 * 25;        // 0.04 を 1 とした反射の強さ
+        #endif
+        half toon = pow(saturate(dot(Nh, hv)), 1 / (rough * rough));
+        toon = saturate((toon - _SpecStart) / max(_SpecEnd - _SpecStart, 0.01)) * _SpecToon;
+        col.rgb += gloss * light * toon;
+        half3 dir = lerp(_WorldSpaceLightPos0.xyz, sun, _SpecLight);
+        hv = normalize(V + dir);
+        half nh = saturate(dot(Nh, hv)), lh = saturate(dot(dir, hv));
+        half r2 = rough * rough;
+        half d = nh * nh * (r2 - 1) + 1.00001;
+        half term = r2 * 0.04 / (d * d * max(0.1, lh * lh) * (rough * 4 + 2));
+        col.rgb += gloss * f * lerp(direct, light * shade.a, _SpecLight) * ((1 - _SpecToon) * term * saturate(dot(Nh, dir)));
+    #endif
+
+    #if defined(_MATCAP) || defined(_MATCAP_ADD)
+        half3 up = normalize(half3(0, 1, 0) - V * (V.y * 0.99));
+        half2 muv = half2(dot(cross(V, up), Nm), dot(up, Nm)) * 0.5 + 0.5;
+        #if defined(_MATCAP)
+            half4 cap = _MatCapTex.SampleLevel(sampler_linear_clamp, muv, 0);
+            cap.rgb *= _MatCapColor.rgb * lerp(1, light, _MatCapLit) * lerp(1, albedo, _MatCapAlbedo);
+            col.rgb = HSBlend(col.rgb, cap.rgb, cap.a * _MatCapStrength * lerp(1, shade.a, _MatCapShade) * HS_MASK(_MaskMatCap), _MatCapMode);
+        #endif
+        #if defined(_MATCAP_ADD)
+            half4 cap2 = _MatCapAddTex.SampleLevel(sampler_linear_clamp, muv, 0);
+            cap2.rgb *= _MatCapAddColor.rgb * lerp(1, light, _MatCapAddLit) * lerp(1, albedo, _MatCapAddAlbedo);
+            col.rgb = HSBlend(col.rgb, cap2.rgb, cap2.a * _MatCapAddStrength * lerp(1, shade.a, _MatCapAddShade) * HS_MASK(_MaskMatCapAdd), _MatCapAddMode);
+        #endif
+    #endif
+
+    // 輪郭の光。_RimPower が 0 なら光の側を少し広くした柔らかい光、それ以外は縁への寄り方を指定する
+    half rim;
+    if (_RimPower > 0)
+    {
+        rim = pow(saturate(1 - abs(dot(Nr, V))), _RimPower) * lerp(1, saturate(dot(Nr, sun) * 0.5 + 0.5), _RimDir);
+        rim = saturate((rim - _RimStart) / max(_RimEnd - _RimStart, 0.002)) * lerp(1, shade.a, _RimShade);
+    }
+    else
+    {
+        rim = saturate((1 - saturate(dot(Nr, normalize(i.rimDir))) - _RimStart) / (_RimEnd - _RimStart));
+        rim *= rim * nl;
+    }
+    col.rgb = HSBlend(col.rgb, _RimColor.rgb * lerp(1, albedo, _RimAlbedo) * lerp(1, light, _RimLit), rim * HS_MASK(_MaskRim), _RimMode);
+
+    #if defined(_HAIRSPECULAR)
+        // 髪の輪: 頭の上方向を抜いた向きと毛の流れの角度で決める
+        half3 headUp = normalize(unity_ObjectToWorld._m01_m11_m21);
+        half3 h = normalize(i.hairDir + Ng - headUp * dot(Ng, headUp));
+        col.rgb += HSRamp(dot(i.bitangent, h) * 0.5 + 0.5, _HairRamp) * lerp(1, albedo, _HairAlbedo) * light * (nl * HS_MASK(_MaskGloss));
+    #endif
+
+    #if defined(_GLITTER)
+        col.rgb += HSGlitter(i.uv, N, V, sun) * _GlitterColor.rgb * lerp(1, albedo, _GlitterAlbedo) * lerp(1, light, _GlitterLit) * lerp(1, shade.a, _GlitterShade) * HS_MASK(_MaskGlitter);
+    #endif
+
+    if (!facing) col.rgb = lerp(col.rgb, _BackColor.rgb * light, _BackColor.a);
+
     #if defined(_EMISSION)
-        half3 glow = _EmissionColor.rgb;
-        #if defined(_EMISSIONMAP)
-            half4 e1 = UNITY_SAMPLE_TEX2D_SAMPLER(_EmissionMap, _MainTex, i.uv);
-            half4 e2 = UNITY_SAMPLE_TEX2D_SAMPLER(_EmissionMap2, _MainTex, i.uv);
-            glow = glow * e1.rgb * e1.a;
+        half3 dim = lerp(1, saturate((1 - light) * sqrt(light)), _EmissionLit);       // 明るい所では光らせない
+        half beat = 1;
+        #if defined(_AUDIOLINK) && defined(SHADER_STAGE_FRAGMENT)
+            // AudioLink: 選んだ帯域の強さで発光を揺らす。無いワールドでは決めた明るさで、点滅の設定があれば「明るい → 暗い」を繰り返す
+            float late = dot(i.uv, _AudioLinkWave.xy) + _AudioLinkWave.z + _AudioLinkWave.w * (1 - saturate(dot(N, V)));
+            uint aw, ah;
+            _AudioTexture.GetDimensions(aw, ah);
+            if (aw > 16) beat = lerp(1, saturate(_AudioTexture.SampleLevel(sampler_linear_clamp, float2(late, (_AudioLinkBand + 0.5) / 64), 0).r), _AudioLinkStrength);
+            else beat = _AudioLinkIdle * saturate(1 - saturate(frac(_Time.y * _AudioLinkPulse.y - late) + _AudioLinkPulse.z) * _AudioLinkPulse.x);
         #endif
-        glow *= lerp(1, albedo, _EmissionAlbedo) * HS_MASK(_MaskEmission);
+        half4 glow = half4(_EmissionColor.rgb, _EmissionStrength * beat);
         #if defined(_EMISSIONMAP)
-            glow += _EmissionColor2.rgb * e2.rgb * e2.a;
+            glow *= UNITY_SAMPLE_TEX2D_SAMPLER(_EmissionMap, _MainTex, i.uv);
         #endif
-        col.rgb += glow * i.front.y;
+        col.rgb = HSBlend(col.rgb, glow.rgb * dim * lerp(1, albedo, _EmissionAlbedo) * HS_MASK(_MaskEmission), glow.a, _EmissionMode);
+        #if defined(_EMISSIONMAP)
+            glow = half4(_EmissionColor2.rgb, _EmissionStrength2 * beat) * UNITY_SAMPLE_TEX2D_SAMPLER(_EmissionMap2, _MainTex, i.uv);
+            col.rgb = HSBlend(col.rgb, glow.rgb * dim, glow.a, _EmissionMode2);
+        #endif
     #endif
 
     col.rgb = lerp(unity_FogColor.rgb, col.rgb, i.ambient.a);
@@ -433,6 +651,12 @@ v2f vert(appdata v)
     #else
         bool mine = false;
     #endif
+    #if defined(HS_PASS_SHADE)
+        float near = HSNear(_SelfShadowFar) * HSFront(_WorldSpaceLightPos0.xyz, normalize(unity_WorldToLight[2].xyz), 0);
+        mine = mine && near > 0;
+    #else
+        float near = 1;
+    #endif
     if (!mine) { o.pos = float4(2, 2, 2, 1); return o; }
     float3 p = mul(unity_ObjectToWorld, v.vertex).xyz;
     o.pos = UnityWorldToClipPos(p);
@@ -447,6 +671,7 @@ v2f vert(appdata v)
     #else
         o.frontFog.y = 1;
     #endif
+    o.frontFog.y *= near;
     return o;
 }
 
@@ -487,8 +712,9 @@ half HSSelfShadow(float3 p, float4 screen, half nl)
     {
         float2 ndc = c.xy * 2 - 1;
         float m = HSWarp(ndc);
-        c.xy = ndc * m * 0.5 + 0.5;
-        density = m * sqrt(HS_WARP_K / (length(ndc) + HS_WARP_K));
+        float shrink = HSShrink(_WorldSpaceLightPos0.xyz, normalize(unity_WorldToLight[2].xyz));
+        c.xy = ndc * m * shrink * 0.5 + 0.5;
+        density = shrink * m * sqrt(HS_WARP_K / (length(ndc) + HS_WARP_K));
         own = HS_OWN;
         // ライトから HS_OWN_NEAR の所の奥行きの値が 1 になる倍率（影を描く側と同じ）
         float4 zn = unity_WorldToShadow[0][2], wn = unity_WorldToShadow[0][3];
@@ -606,8 +832,8 @@ half4 frag(v2f i, bool facing : SV_IsFrontFace) : SV_Target
         return half4(tint, 1);
     #else
     UNITY_LIGHT_ATTENUATION(atten, i, i.worldPos);
-    half3 light = saturate(_LightColor0.rgb * (atten * i.frontFog.x));
-    return half4(col.rgb * HSRamp(saturate(nl * 0.5 + 0.5), _ShadeRamp) * light * (i.frontFog.y * col.a), 1);
+    half3 light = min(_LightColor0.rgb * (atten * i.frontFog.x), _LightMax);
+    return half4(col.rgb * HSRamp(max(nl * 0.5 + 0.5, 0.012), _ShadeRamp) * light * (i.frontFog.y * col.a), 1);
     #endif
 }
 #endif
@@ -648,7 +874,12 @@ v2f vert(appdata v)
         float range = abs(UNITY_MATRIX_P._m23 / UNITY_MATRIX_P._m22);
         // ほかの人の影用ライトには影を落とさない
         if (range > HS_RANGE - 0.0005 && range < HS_RANGE + 1 && !HSIsMyRange(range)) { o.pos = float4(2, 2, 2, 1); return o; }
-        o.pos.xy *= HSWarp(o.pos.xy / max(o.pos.w, 1e-4));
+        // 遠くて影を出さないときは、影の画像にも描かない（薄くなって消えた所より少し先から）
+        if (HSNear(_SelfShadowFar * 1.1) <= 0) { o.pos = float4(2, 2, 2, 1); return o; }
+        // 後ろ姿と、画面の外にいるときも描かない
+        float3 dir = -normalize(UNITY_MATRIX_V[2].xyz), light = -mul(float3(UNITY_MATRIX_V._m03, UNITY_MATRIX_V._m13, UNITY_MATRIX_V._m23), (float3x3)UNITY_MATRIX_V);
+        if (HSFront(light, dir, 0.1) <= 0 || HSOutOfView()) { o.pos = float4(2, 2, 2, 1); return o; }
+        o.pos.xy *= HSWarp(o.pos.xy / max(o.pos.w, 1e-4)) * HSShrink(light, dir);
         float stretch = 1 / (UNITY_MATRIX_P._m23 / HS_OWN_NEAR - UNITY_MATRIX_P._m22);
         o.pos.z = lerp(clip.z * stretch + (o.pos.z - clip.z), o.pos.w, HS_OWN);
         o.tagged = 1;

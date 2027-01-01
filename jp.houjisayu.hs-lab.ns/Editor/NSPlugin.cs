@@ -50,8 +50,17 @@ namespace HoujiSayu.HSLab.NS
                 NSMenu.SetDefaults(ctx);
             }
 
-            // 移行ボタンで変換したマテリアルは、アニメーションで差し替える分も変換後の物にする
-            if (s != null && s.converted.Count > 0) services.AnimationIndex.RewriteObjectCurves(o => o is Material ? NSMigrate.Converted(s, (Material)o) : o);
+            // 移行ボタンで変換したマテリアルは、アニメーションで差し替える分も変換後の物にする。移行していない場所（今のマテリアルが別のシェーダー）は変えない
+            if (s != null && s.converted.Count > 0) services.AnimationIndex.RewriteObjectCurves((b, o) =>
+            {
+                if (!(o is Material)) return o;
+                var go = services.ObjectPathRemapper.GetObjectForPath(b.path);
+                var r = go == null ? null : go.GetComponent<Renderer>();
+                var slot = System.Text.RegularExpressions.Regex.Match(b.propertyName, "\\[(\\d+)\\]");
+                int i = slot.Success ? int.Parse(slot.Groups[1].Value) : -1;
+                if (r != null && i >= 0 && i < r.sharedMaterials.Length && !ShadowLightTool.Is(r.sharedMaterials[i])) return o;
+                return NSMigrate.Converted(s, (Material)o);
+            });
 
             var animated = NSOptimize.Animated(services);
             var map = new Dictionary<Material, Material>();

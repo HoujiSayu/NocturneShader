@@ -23,16 +23,23 @@ namespace HoujiSayu.HSLab.NS
             var any = cmd.context as GameObject ?? Selection.activeGameObject;
             var desc = any == null ? null : any.GetComponentInParent<VRCAvatarDescriptor>(true);
             if (desc == null) { EditorUtility.DisplayDialog("NocturneShader", "ヒエラルキーでアバターを選んでから実行してください。", "OK"); return; }
-            if (!EditorUtility.DisplayDialog("NocturneShader", "「" + desc.name + "」を NocturneShader に移行します。\n\n・lilToon と NonToon のマテリアルを複製して変換\n・顔、髪、体に合わせた影の設定\n・影用ライトと Nocturne メニューの追加\n\n元のマテリアルは変わりません。後から元に戻せます。", "移行する", "やめる")) return;
-            string report;
-            var s = Run(desc.gameObject, out report);
-            if (s != null) { Selection.activeGameObject = s.gameObject; EditorGUIUtility.PingObject(s); }
-            Debug.Log("[HS-Lab NocturneShader] " + report);
-            EditorUtility.DisplayDialog("NocturneShader", report, "OK");
+            NSMigrateWindow.Open(desc.gameObject);
         }
 
-        // 移行する。できないときは null と理由を返す
-        public static ShadowLight Run(GameObject avatar, out string report)
+        public static IEnumerable<Renderer> Targets(GameObject avatar)
+        {
+            return avatar.GetComponentsInChildren<Renderer>(true).Where(x => x is SkinnedMeshRenderer || x is MeshRenderer);
+        }
+
+        // 変換できないマテリアルなら、短い理由を返す
+        public static string Reason(Material m)
+        {
+            if (NSLilToon.Is(m)) { var kind = NSLilToon.Unsupported(m); return kind == null ? null : kind + "は未対応"; }
+            return m.HasProperty("_SharedGradients") || ShadowLightTool.Is(m) ? null : m.shader == null || m.shader.name == "Hidden/InternalErrorShader" ? "シェーダーがない" : m.shader.name.Substring(m.shader.name.LastIndexOf('/') + 1) + " は未対応";
+        }
+
+        // 移行する。できないときは null と理由を返す。pick = 変換する場所（メッシュとマテリアルの番号）と種類。null なら全部を自動で
+        public static ShadowLight Run(GameObject avatar, out string report, Dictionary<(Renderer, int), NSRole> pick = null)
         {
             Undo.IncrementCurrentGroup();
             var old = avatar.GetComponentInChildren<ShadowLight>(true);
@@ -47,27 +54,23 @@ namespace HoujiSayu.HSLab.NS
             var roles = new NSRoles(avatar);
             var folder = Folder + "/" + Regex.Replace(avatar.name, "[\\\\/:*?\"<>|]", "_").Trim(' ', '.');
             var created = new HashSet<Material>();
+            var tuned = new HashSet<Material>();       // 変換済みで、種類の設定だけ入れた物
             int faces = 0;
             try
             {
                 System.Func<Material, NSRole, Material> convert = (m, role) =>
                 {
                     if (m == null) return null;
-                    if (ShadowLightTool.Is(m)) { ApplyRole(m, role); return m; }
+                    if (ShadowLightTool.Is(m)) { if (CanApply(m, role)) tuned.Add(m); ApplyRole(m, role); return m; }
                     Material n;
                     if (made.TryGetValue((m, role), out n)) return n;
                     n = Known(s, m, role);
                     if (n == null)
                     {
                         EditorUtility.DisplayProgressBar("NocturneShader に移行", m.name, 0.5f);
-                        if (NSLilToon.Is(m))
-                        {
-                            var reason = NSLilToon.Unsupported(m);
-                            if (reason != null) { kept.Add(m.name + "（" + reason + "）"); return m; }
-                            n = NSLilToon.Convert(m, folder, notes);
-                        }
-                        else if (m.HasProperty("_SharedGradients")) n = NocturneShaderConverter.Convert(m);
-                        else { kept.Add(m.name + "（" + (m.shader == null ? "シェーダーなし" : m.shader.name) + "）"); return m; }
+                        var reason = Reason(m);
+                        if (reason != null) { kept.Add(m.name + "（" + reason + "）"); return m; }
+                        n = NSLilToon.Is(m) ? NSLilToon.Convert(m, folder, notes) : NocturneShaderConverter.Convert(m);
                         SetRole(n, role);
                         NSLilToon.Save(n, folder, n.name + ".mat");
                         s.originals.Add(m); s.converted.Add(n); created.Add(n);
@@ -76,10 +79,11 @@ namespace HoujiSayu.HSLab.NS
                     return n;
                 };
 
-                foreach (var r in avatar.GetComponentsInChildren<Renderer>(true).Where(x => x is SkinnedMeshRenderer || x is MeshRenderer))
+                var left = new HashSet<Material>();        // 選ばなかった場所のマテリアル
+                foreach (var r in Targets(avatar))
                 {
                     var from = r.sharedMaterials;
-                    var to = from.Select((m, i) => { var role = roles.Of(r, i); if (role == NSRole.Face) faces++; return convert(m, role); }).ToArray();
+                    var to = from.Select((m, i) => { var role = roles.Of(r, i); if (pick != null && !pick.TryGetValue((r, i), out role)) { left.Add(m); return m; } if (role == NSRole.Face) faces++; return convert(m, role); }).ToArray();
                     if (from.SequenceEqual(to)) continue;
                     Undo.RecordObject(r, "NocturneShader に移行");
                     r.sharedMaterials = to;
@@ -90,7 +94,7 @@ namespace HoujiSayu.HSLab.NS
                 var related = EditorUtility.CollectDependencies(new Object[] { avatar });
                 foreach (var m in related.OfType<Material>().Where(m => !s.converted.Contains(m) && !ShadowLightTool.Is(m) && (NSLilToon.Is(m) || m.HasProperty("_SharedGradients"))).ToList())
                 {
-                    if (s.originals.Contains(m)) continue;
+                    if (s.originals.Contains(m) || left.Contains(m)) continue;
                     convert(m, NSRoles.ByName(m.name));
                 }
                 var lost = related.OfType<AnimationClip>().Distinct().SelectMany(AnimationUtility.GetCurveBindings).Where(b => b.propertyName.StartsWith("material."))
@@ -109,9 +113,10 @@ namespace HoujiSayu.HSLab.NS
             Undo.SetCurrentGroupName("NocturneShader に移行");
             Undo.CollapseUndoOperations(Undo.GetCurrentGroup());
 
-            if (faces == 0) notes.Add("顔のマテリアルを見分けられませんでした。顔のマテリアルで「顔として扱う」をオンにしてください（顔と体が同じマテリアルのときは、オフのままにします）");
-            report = "移行しました。変換したマテリアル: " + made.Values.Distinct().Count() + " 個（保存先: " + folder + "）";
-            if (kept.Count > 0) report += "\n\nそのまま残した物:\n・" + string.Join("\n・", kept.Take(12)) + (kept.Count > 12 ? "\n・ほか " + (kept.Count - 12) + " 個" : "");
+            if (faces == 0 && !ShadowLightTool.Materials(avatar).Any(m => m.GetFloat("_SelfShadowFace") > 0.5f)) notes.Add(pick != null ? "「顔」の欄が空です。顔のメッシュを入れて、もう一度「移行する」を押してください" : "顔のマテリアルを見分けられませんでした。顔のマテリアルで「顔として扱う」をオンにしてください（顔と体が同じマテリアルのときは、オフのままにします）");
+            int count = made.Values.Distinct().Count();
+            report = count == 0 && tuned.Count > 0 ? "変換済みのマテリアル " + tuned.Count + " 個に、顔・髪・体の設定を入れました" : "移行しました。変換したマテリアル: " + count + " 個（保存先: " + folder + "）";
+            if (kept.Count > 0) report += "\n\n変換できないので、そのまま残した物:\n・" + string.Join("\n・", kept.Take(12)) + (kept.Count > 12 ? "\n・ほか " + (kept.Count - 12) + " 個" : "");
             if (notes.Count > 0) report += "\n\n確認してください:\n・" + string.Join("\n・", notes);
             return s;
         }
@@ -152,10 +157,15 @@ namespace HoujiSayu.HSLab.NS
             return s != null && s.FindPropertyIndex(p) >= 0;
         }
 
+        public static bool CanApply(Material m, NSRole role)
+        {
+            return role != NSRole.Other && m.GetFloat("_SelfShadowFace") <= 0.5f && Mathf.Approximately(m.GetFloat("_SelfShadowSmooth"), 0.0004f) && Mathf.Approximately(m.GetFloat("_SelfShadowOffset"), 0.009f);
+        }
+
         // すでに NocturneShader のマテリアルは、標準の値のままのときだけ直す（自分で調整した値は変えない）
         static void ApplyRole(Material m, NSRole role)
         {
-            if (role == NSRole.Other || m.GetFloat("_SelfShadowFace") > 0.5f || !Mathf.Approximately(m.GetFloat("_SelfShadowSmooth"), 0.0004f) || !Mathf.Approximately(m.GetFloat("_SelfShadowOffset"), 0.009f)) return;
+            if (!CanApply(m, role)) return;
             Undo.RecordObject(m, "NocturneShader に移行");
             SetRole(m, role);
             EditorUtility.SetDirty(m);

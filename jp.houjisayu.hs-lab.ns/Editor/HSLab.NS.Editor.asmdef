@@ -5,7 +5,8 @@
         "jp.houjisayu.hs-lab.ns.runtime",
         "nadena.dev.ndmf",
         "nadena.dev.ndmf.runtime",
-        "nadena.dev.modular-avatar.core"
+        "nadena.dev.modular-avatar.core",
+        "nadena.dev.modular-avatar.core.editor"
     ],
     "includePlatforms": [ "Editor" ],
     "excludePlatforms": [],

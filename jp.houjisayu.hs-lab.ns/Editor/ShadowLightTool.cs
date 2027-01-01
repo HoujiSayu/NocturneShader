@@ -170,6 +170,7 @@ namespace HoujiSayu.HSLab.NS
 
             EditorGUILayout.LabelField("アップロード時の番号", ShadowLightTool.BuildNumber(s, avatar).ToString());
             EditorGUILayout.LabelField("NocturneShader のマテリアル", mats.Count + " 個");
+            if (GUILayout.Button("移行の画面を開く（衣装の追加など）")) NSMigrateWindow.Open(avatar);
             if (s.converted.Count > 0 && GUILayout.Button("元のシェーダーのマテリアルに戻す"))
                 EditorUtility.DisplayDialog("NocturneShader", NSMigrate.Restore(s, avatar) + " 個のメッシュを、移行前のマテリアルに戻しました。もう一度移行するときは、右クリック →「HS-Lab > アバターを NocturneShader に移行する」です。影用ライトもいらないときは、このオブジェクトを消してください。", "OK");
             if (GUILayout.Button("位置と設定を元に戻す"))

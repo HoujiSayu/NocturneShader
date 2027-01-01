@@ -100,7 +100,7 @@ P='''Shader "HS-Lab/NocturneShader%(suffix)s"
 
     SubShader
     {
-        Tags { "RenderType"="Opaque" "Queue"="Geometry" "VRCFallback"="Toon" }
+        Tags { "DisableBatching"="True" "RenderType"="Opaque" "Queue"="Geometry" "VRCFallback"="Toon" }
 
         Pass
         {
